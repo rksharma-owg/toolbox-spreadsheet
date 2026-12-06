@@ -1,0 +1,83 @@
+name: SAMM workbook preflight
+
+on:
+  push:
+    branches: [ci/samm-200-preflight]
+
+permissions:
+  contents: read
+
+jobs:
+  workbook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PATCH_SHA: 0b9d72130a1591bd6b85e88188a41fda8e56c559
+      BASE_SHA: eea8d141627051c7c243bef9f18837bcbe3f6ef7
+      MODEL_SHA: 21352e0fc79a6764abcd83a008690e32d2d5a3fe
+    steps:
+      - name: Check out and verify contribution and upstream base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 0b9d72130a1591bd6b85e88188a41fda8e56c559
+          path: contribution
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out SAMM v2.2.0 model
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: owaspsamm/core
+          ref: 21352e0fc79a6764abcd83a008690e32d2d5a3fe
+          path: core
+          persist-credentials: false
+      - name: Verify inputs and build release action image
+        run: |
+          set -euo pipefail
+          test "$(git -C contribution rev-parse HEAD)" = "$PATCH_SHA"
+          test "$(git -C contribution rev-parse HEAD^)" = "$BASE_SHA"
+          test "$(git -C core rev-parse HEAD)" = "$MODEL_SHA"
+          printf 'Contribution %s\nUpstream base %s\nSAMM model %s\n' "$PATCH_SHA" "$BASE_SHA" "$MODEL_SHA"
+          git -C contribution diff --check "$BASE_SHA" "$PATCH_SHA"
+          git -C contribution worktree add --detach "$RUNNER_TEMP/generator-base" "$BASE_SHA"
+          docker build -t samm-generator contribution
+      - name: Run regression tests in the release image
+        run: |
+          docker run --rm --network none samm-generator sh -ec 'python --version; python -m pip check; python -B -m unittest discover -s tests -v'
+      - name: Generate baseline and patched release workbooks
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/samm-output/baseline" "$RUNNER_TEMP/samm-output/patched"
+          docker run --rm --network none -e INPUT_VERSION=2.2.0 \
+            -v "$RUNNER_TEMP/generator-base:/opt/app:ro" \
+            -v "$GITHUB_WORKSPACE/core/model:/github/workspace/model:ro" \
+            -v "$RUNNER_TEMP/samm-output/baseline:/github/workspace" samm-generator
+          docker run --rm --network none -e INPUT_VERSION=2.2.0 \
+            -v "$GITHUB_WORKSPACE/core/model:/github/workspace/model:ro" \
+            -v "$RUNNER_TEMP/samm-output/patched:/github/workspace" samm-generator
+      - name: Verify generated workbook parts and named ranges
+        run: |
+          python3 - <<'PY'
+          from os import environ
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          from zipfile import ZipFile
+
+          output = Path(environ["RUNNER_TEMP"]) / "samm-output"
+          with ZipFile(output / "baseline/SAMM_spreadsheet.xlsx") as base, ZipFile(output / "patched/SAMM_spreadsheet.xlsx") as patched:
+              before, after = set(base.namelist()), set(patched.namelist())
+              assert before - after == {"xl/externalLinks/externalLink1.xml", "xl/externalLinks/_rels/externalLink1.xml.rels"}
+              assert not after - before
+              changed = {name for name in after if base.read(name) != patched.read(name)}
+              assert changed <= {"[Content_Types].xml", "xl/_rels/workbook.xml.rels", "xl/workbook.xml", "docProps/core.xml"}, changed
+              old_book = ET.fromstring(base.read("xl/workbook.xml"))
+              new_book = ET.fromstring(patched.read("xl/workbook.xml"))
+              old_names = old_book.findall(".//{*}definedName")
+              new_names = new_book.findall(".//{*}definedName")
+              assert len(old_names) == len(new_names)
+              for old, new in zip(old_names, new_names):
+                  assert new.attrib == old.attrib
+                  assert new.text == (old.text.replace("'[1]DV-Lists'!", "'DV-Lists'!") if old.text else old.text)
+              assert sum(old.text != new.text for old, new in zip(old_names, new_names)) == 90
+              assert not new_book.findall(".//{*}externalReference")
+          print("Generated workbook verified: 90 local named ranges, no external workbook link, identical worksheet and dropdown validation XML.")
+          PY
