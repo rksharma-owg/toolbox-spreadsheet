@@ -1,0 +1,61 @@
+name: SAMM Scorecard preflight
+on:
+  push:
+    branches: [ci/samm-scorecard-preflight]
+permissions:
+  contents: read
+jobs:
+  workbook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: owaspsamm/core
+          ref: 21352e0fc79a6764abcd83a008690e32d2d5a3fe
+          path: core
+          persist-credentials: false
+      - name: Verify contribution and build release image
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/contribution" 1d7454e1cc01b3b3aae87ce157c74787950525bc
+          git worktree add --detach "$RUNNER_TEMP/baseline" eea8d141627051c7c243bef9f18837bcbe3f6ef7
+          test "$(git -C "$RUNNER_TEMP/contribution" rev-parse HEAD)" = 1d7454e1cc01b3b3aae87ce157c74787950525bc
+          test "$(git -C "$RUNNER_TEMP/contribution" rev-parse HEAD^)" = eea8d141627051c7c243bef9f18837bcbe3f6ef7
+          test "$(git -C core rev-parse HEAD)" = 21352e0fc79a6764abcd83a008690e32d2d5a3fe
+          git diff --check eea8d141627051c7c243bef9f18837bcbe3f6ef7 1d7454e1cc01b3b3aae87ce157c74787950525bc
+          docker build -t samm-generator "$RUNNER_TEMP/contribution"
+      - name: Run regression tests and generate both workbooks
+        run: |
+          set -euo pipefail
+          docker run --rm --network none samm-generator sh -ec 'python --version; python -m pip check; python -B -m unittest discover -s tests -v'
+          for variant in baseline contribution; do
+            output="$RUNNER_TEMP/output/$variant"
+            mkdir -p "$output"
+            docker run --rm --network none -e INPUT_VERSION=2.2.0 \
+              -v "$RUNNER_TEMP/$variant/resources/SAMM_spreadsheet.xlsx:/opt/app/resources/SAMM_spreadsheet.xlsx:ro" \
+              -v "$GITHUB_WORKSPACE/core/model:/github/workspace/model:ro" \
+              -v "$output:/github/workspace" samm-generator
+          done
+      - name: Check generated package and Scorecard rules
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from os import environ
+          from pathlib import Path
+          from zipfile import ZipFile
+          output = Path(environ["RUNNER_TEMP"]) / "output"
+          with ZipFile(output / "baseline/SAMM_spreadsheet.xlsx") as original, ZipFile(output / "contribution/SAMM_spreadsheet.xlsx") as patched:
+              assert original.namelist() == patched.namelist()
+              changes = {item for item in original.namelist() if original.read(item) != patched.read(item)}
+              assert changes == {"xl/worksheets/sheet5.xml"}, changes
+          print("Only the generated Scorecard worksheet changed.")
+          PY
+          generated="$RUNNER_TEMP/output/contribution/SAMM_spreadsheet.xlsx"
+          docker run --rm --network none \
+            -v "$generated:/opt/app/resources/SAMM_spreadsheet.xlsx:ro" \
+            samm-generator python -B -m unittest discover -s tests -v
